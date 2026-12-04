@@ -3,6 +3,9 @@
 
 #include <memory>
 #include <ros/ros.h>
+#include <std_msgs/Float64MultiArray.h>
+#include <nav_msgs/Path.h>
+#include <geometry_msgs/PoseStamped.h>
 #include <Eigen/Eigen>
 #include "uav_mpc/mpc_backend.h"
 
@@ -14,10 +17,14 @@ struct BuffMpcConfig;
 //   - 12 维平坦状态 [p3; psi; v3; psi_dot; a3; psi_ddot]，4 维输入 [jerk3; psi_ddd]
 //   - N=10, dt=0.2（与 ACADO 同为 2 s 时域）
 //   - 内部把 RefTraj 下采样到 0.2 s，并用 Flat2Ori 转成 [T_acc, wx, wy, wz]
+//
+// 调试输出（方案 A）：/mpc_debug/buff/* 全部使用标准消息，可直接
+//   rostopic echo -b <bag> -p /mpc_debug/buff/<name> > <name>.csv
+// 只在真正调用求解器的步发布，因此各 topic 的行序/行数严格对应同一个求解步。
 class BuffMpcBackend : public MPCBackend
 {
   public:
-    BuffMpcBackend();
+    explicit BuffMpcBackend(ros::NodeHandle& nh);
     ~BuffMpcBackend() override;
 
     bool init(const nav_msgs::Odometry& start_odom) override;
@@ -28,6 +35,8 @@ class BuffMpcBackend : public MPCBackend
     std::string name() const override { return "buffmpc"; }
 
   private:
+    ros::NodeHandle& nh_;
+
     // 生成库对象与配置（配置必须在后端生命周期内常驻）
     std::unique_ptr<BuffMPC> lib_;
     std::unique_ptr<Buff> solver_;
@@ -54,11 +63,30 @@ class BuffMpcBackend : public MPCBackend
     double last_v_stamp_ = -1.0;
     Eigen::Vector3d a_filtered_ = Eigen::Vector3d::Zero();
 
+    // ---- 调试输出（/mpc_debug/buff/*）----
+    bool debug_enable_ = true;
+    unsigned int debug_seq_ = 0;
+    ros::Publisher pub_meta_, pub_x0_, pub_flat_ref_, pub_x_ref_, pub_u_ref_,
+        pub_state_seq_, pub_input_seq_, pub_control_,
+        pub_pred_path_, pub_ref_path_, pub_flat_ref_path_;
+    // 复用的消息对象，避免每步堆分配
+    std_msgs::Float64MultiArray debug_arr_;
+    nav_msgs::Path debug_pred_path_, debug_ref_path_, debug_flat_ref_path_;
+
     void buildConfig();
     void estimateFlatState(const nav_msgs::Odometry& odom, double x0[12]);
     void buildWindow(const double x0[12], double ref_state[12][11], double ref_input[4][10]);
     bool computeFlatControl(const double x0[12], const double a_pred[3],
                             const double u0[4], Eigen::Vector4f& control);
+
+    // 调试发布
+    void initDebugIO();
+    void publishDebug(const double x0[12], const double a_pred[3], const double u0[4],
+                      const Eigen::Vector4f& control, bool ok,
+                      double scp_iter, double scp_time,
+                      const ros::Time& odom_stamp, const ros::Time& solve_stamp);
+    static geometry_msgs::PoseStamped flatPose(const double* x, const ros::Time& stamp);
+    static geometry_msgs::PoseStamped samplePose(const RefSample& s, const ros::Time& stamp);
 };
 
 #endif

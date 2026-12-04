@@ -51,7 +51,7 @@ void MPCRos::ExectControl()
   std::string backend_name = "acado";
   ros::param::param<std::string>("~mpc_backend", backend_name, "acado");
   if (backend_name == "buffmpc")
-    backend = new BuffMpcBackend();
+    backend = new BuffMpcBackend(nh);
   else
     backend = new AcadoBackend(nh);
   ROS_INFO("[MPC] backend = %s", backend->name().c_str());

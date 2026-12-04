@@ -7,6 +7,7 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   rospy
   std_msgs
+  nav_msgs
   Eigen3
   quadrotor_msgs
 )
@@ -41,11 +42,28 @@ target_include_directories(mpc_solver PUBLIC
   externals/qpoases
   externals/qpoases/INCLUDE
   externals/qpoases/SRC)
-  
+
+# ---- FasterMPC(BuffMPC) 生成库 ----
+# 由 MATLAB Coder 24.1 生成，源文件已 vendored 到 third_party/BuffMPC。
+# 只收集顶层 *.cpp / *.c（examples/ interface/ 子目录不参与，与 FasterMPC 根 CMakeLists 一致）。
+file(GLOB BUFFMPC_SOURCES CONFIGURE_DEPENDS
+  ${PROJECT_SOURCE_DIR}/third_party/BuffMPC/*.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/BuffMPC/*.c)
+
+add_library(buffmpc_solver STATIC ${BUFFMPC_SOURCES})
+target_include_directories(buffmpc_solver PUBLIC
+  ${PROJECT_SOURCE_DIR}/third_party/BuffMPC)
+target_compile_definitions(buffmpc_solver PUBLIC MODEL=BuffMPC)
+target_compile_options(buffmpc_solver PRIVATE -O3 -fwrapv)
+set_target_properties(buffmpc_solver PROPERTIES
+  CXX_STANDARD 11
+  CXX_STANDARD_REQUIRED ON)
+
 include_directories(
   include
   ${PROJECT_SOURCE_DIR}/model/quadrotor_mpc_codegen
   ${PROJECT_SOURCE_DIR}/externals/qpoases
+  ${PROJECT_SOURCE_DIR}/third_party/BuffMPC
   ${PROJECT_SOURCE_DIR}/include
   ${EIGEN_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIRS}
@@ -55,8 +73,11 @@ include_directories(
 add_executable(mpc_node
   src/mpc_node.cpp
   src/mpc_wrapper.cpp
+  src/acado_backend.cpp
+  src/buffmpc_backend.cpp
   src/ros_mission.cpp)
   
 target_link_libraries(mpc_node
   mpc_solver
+  buffmpc_solver
   ${catkin_LIBRARIES})

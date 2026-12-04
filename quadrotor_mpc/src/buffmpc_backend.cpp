@@ -19,6 +19,8 @@ constexpr int kInputDim = 4;
 constexpr int kN = 10;
 constexpr int kConNumMax = 30;
 constexpr int kDynamicDim = 3;
+// /mpc_debug/buff/flat_ref 固定记录的点数（与 FSM 的 Ksample+1 = 21 对齐）
+constexpr int kRefLogPoints = 21;
 constexpr double kDt = 0.2;      // N=10, dt=0.2 => 时域 2.0 s
 constexpr double kG = 9.8066;    // 与链路其余部分保持一致（z 向上，F = a + g e_z）
 
@@ -215,6 +217,16 @@ double YawFromQuaternion(const geometry_msgs::Quaternion& q_msg)
     psi -= 2.0 * M_PI;
   return psi;
 }
+
+bool AllFinite(const double* p, int n)
+{
+  for (int i = 0; i < n; ++i)
+  {
+    if (!std::isfinite(p[i]))
+      return false;
+  }
+  return true;
+}
 }  // namespace
 
 // 生成库需要的定长配置结构，必须在后端生命周期内常驻
@@ -228,13 +240,14 @@ struct BuffMpcConfig
   cell_1 constraints_Term;
 };
 
-BuffMpcBackend::BuffMpcBackend()
-    : lib_(new BuffMPC()), solver_(new Buff())
+BuffMpcBackend::BuffMpcBackend(ros::NodeHandle& nh)
+    : nh_(nh), lib_(new BuffMPC()), solver_(new Buff())
 {
   std::fill(x_ref_, x_ref_ + 132, 0.0);
   std::fill(u_ref_, u_ref_ + 40, 0.0);
   std::fill(state_seq_, state_seq_ + 132, 0.0);
   std::fill(input_seq_, input_seq_ + 40, 0.0);
+  initDebugIO();
 }
 
 BuffMpcBackend::~BuffMpcBackend() = default;
@@ -418,6 +431,163 @@ bool BuffMpcBackend::computeFlatControl(const double x0[12], const double a_pred
   return true;
 }
 
+void BuffMpcBackend::initDebugIO()
+{
+  ros::param::param<bool>("~buffmpc/debug", debug_enable_, true);
+  if (!debug_enable_)
+    return;
+
+  pub_meta_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/meta", 10);
+  pub_x0_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/x0", 10);
+  pub_flat_ref_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/flat_ref", 10);
+  pub_x_ref_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/x_ref", 10);
+  pub_u_ref_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/u_ref", 10);
+  pub_state_seq_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/state_seq", 10);
+  pub_input_seq_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/input_seq", 10);
+  pub_control_ = nh_.advertise<std_msgs::Float64MultiArray>("/mpc_debug/buff/control", 10);
+  pub_pred_path_ = nh_.advertise<nav_msgs::Path>("/mpc_debug/buff/pred_path", 10);
+  pub_ref_path_ = nh_.advertise<nav_msgs::Path>("/mpc_debug/buff/ref_path", 10);
+  pub_flat_ref_path_ = nh_.advertise<nav_msgs::Path>("/mpc_debug/buff/flat_ref_path", 10);
+}
+
+geometry_msgs::PoseStamped BuffMpcBackend::flatPose(const double* x,
+                                                    const ros::Time& stamp)
+{
+  // 平坦状态 [p3; psi; ...]，只取位置与偏航
+  geometry_msgs::PoseStamped ps;
+  ps.header.stamp = stamp;
+  ps.header.frame_id = "world";
+  ps.pose.position.x = x[0];
+  ps.pose.position.y = x[1];
+  ps.pose.position.z = x[2];
+  ps.pose.orientation.w = std::cos(0.5 * x[3]);
+  ps.pose.orientation.x = 0.0;
+  ps.pose.orientation.y = 0.0;
+  ps.pose.orientation.z = std::sin(0.5 * x[3]);
+  return ps;
+}
+
+geometry_msgs::PoseStamped BuffMpcBackend::samplePose(const RefSample& s,
+                                                      const ros::Time& stamp)
+{
+  geometry_msgs::PoseStamped ps;
+  ps.header.stamp = stamp;
+  ps.header.frame_id = "world";
+  ps.pose.position.x = s.p.x();
+  ps.pose.position.y = s.p.y();
+  ps.pose.position.z = s.p.z();
+  ps.pose.orientation.w = std::cos(0.5 * s.yaw);
+  ps.pose.orientation.x = 0.0;
+  ps.pose.orientation.y = 0.0;
+  ps.pose.orientation.z = std::sin(0.5 * s.yaw);
+  return ps;
+}
+
+void BuffMpcBackend::publishDebug(const double x0[12], const double a_pred[3],
+                                  const double u0[4], const Eigen::Vector4f& control,
+                                  bool ok, double scp_iter, double scp_time,
+                                  const ros::Time& odom_stamp,
+                                  const ros::Time& solve_stamp)
+{
+  ++debug_seq_;
+
+  bool finite = AllFinite(x0, kStateDim) && AllFinite(state_seq_, 132) &&
+                AllFinite(input_seq_, 40) && std::isfinite(control[0]) &&
+                std::isfinite(control[1]) && std::isfinite(control[2]) &&
+                std::isfinite(control[3]);
+
+  // 1) meta: [seq, odom_stamp, solve_stamp, due, scp_iter, scp_time, solve_hz, finite]
+  debug_arr_.data.assign({static_cast<double>(debug_seq_), odom_stamp.toSec(),
+                          solve_stamp.toSec(), 1.0, scp_iter, scp_time, solve_hz_,
+                          finite ? 1.0 : 0.0});
+  pub_meta_.publish(debug_arr_);
+
+  // 2) x0: 12 维平坦状态
+  debug_arr_.data.assign(x0, x0 + kStateDim);
+  pub_x0_.publish(debug_arr_);
+
+  // 3) flat_ref: [dt, ns] + 21 x [p3, v3, a3, yaw]（不足补末点，无参考补 0）
+  const int ns = static_cast<int>(flat_ref_.samples.size());
+  debug_arr_.data.clear();
+  debug_arr_.data.reserve(2 + 10 * kRefLogPoints);
+  debug_arr_.data.push_back(flat_ref_.dt);
+  debug_arr_.data.push_back(static_cast<double>(ns));
+  for (int j = 0; j < kRefLogPoints; ++j)
+  {
+    if (ns > 0)
+    {
+      const RefSample& s = flat_ref_.samples[std::min(j, ns - 1)];
+      debug_arr_.data.push_back(s.p.x());
+      debug_arr_.data.push_back(s.p.y());
+      debug_arr_.data.push_back(s.p.z());
+      debug_arr_.data.push_back(s.v.x());
+      debug_arr_.data.push_back(s.v.y());
+      debug_arr_.data.push_back(s.v.z());
+      debug_arr_.data.push_back(s.a.x());
+      debug_arr_.data.push_back(s.a.y());
+      debug_arr_.data.push_back(s.a.z());
+      debug_arr_.data.push_back(s.yaw);
+    }
+    else
+    {
+      debug_arr_.data.insert(debug_arr_.data.end(), 10, 0.0);
+    }
+  }
+  pub_flat_ref_.publish(debug_arr_);
+
+  // 4/5) 求解器输入窗口（列主序 12x11 / 4x10）
+  debug_arr_.data.assign(x_ref_, x_ref_ + kStateDim * (kN + 1));
+  pub_x_ref_.publish(debug_arr_);
+  debug_arr_.data.assign(u_ref_, u_ref_ + kInputDim * kN);
+  pub_u_ref_.publish(debug_arr_);
+
+  // 6/7) 求解器输出序列
+  debug_arr_.data.assign(state_seq_, state_seq_ + kStateDim * (kN + 1));
+  pub_state_seq_.publish(debug_arr_);
+  debug_arr_.data.assign(input_seq_, input_seq_ + kInputDim * kN);
+  pub_input_seq_.publish(debug_arr_);
+
+  // 8) control: [a_pred3, u0_4, F, wx, wy, wz, ok]
+  debug_arr_.data.assign({a_pred[0], a_pred[1], a_pred[2],
+                          u0[0], u0[1], u0[2], u0[3],
+                          static_cast<double>(control[0]),
+                          static_cast<double>(control[1]),
+                          static_cast<double>(control[2]),
+                          static_cast<double>(control[3]),
+                          ok ? 1.0 : 0.0});
+  pub_control_.publish(debug_arr_);
+
+  // 9) 预测轨迹（state_seq 的位置 + 偏航）
+  debug_pred_path_.header.stamp = odom_stamp;
+  debug_pred_path_.header.frame_id = "world";
+  debug_pred_path_.poses.clear();
+  for (int c = 0; c <= kN; ++c)
+    debug_pred_path_.poses.push_back(flatPose(&state_seq_[kStateDim * c], odom_stamp));
+  pub_pred_path_.publish(debug_pred_path_);
+
+  // 10) 求解器参考窗口
+  debug_ref_path_.header.stamp = odom_stamp;
+  debug_ref_path_.header.frame_id = "world";
+  debug_ref_path_.poses.clear();
+  for (int c = 0; c <= kN; ++c)
+    debug_ref_path_.poses.push_back(flatPose(&x_ref_[kStateDim * c], odom_stamp));
+  pub_ref_path_.publish(debug_ref_path_);
+
+  // 11) FSM 下发的原始参考（固定 21 点，保证 CSV 列稳定）
+  debug_flat_ref_path_.header.stamp = odom_stamp;
+  debug_flat_ref_path_.header.frame_id = "world";
+  debug_flat_ref_path_.poses.clear();
+  for (int j = 0; j < kRefLogPoints; ++j)
+  {
+    if (ns > 0)
+      debug_flat_ref_path_.poses.push_back(
+          samplePose(flat_ref_.samples[std::min(j, ns - 1)], odom_stamp));
+    else
+      debug_flat_ref_path_.poses.push_back(flatPose(x0, odom_stamp));
+  }
+  pub_flat_ref_path_.publish(debug_flat_ref_path_);
+}
+
 bool BuffMpcBackend::solve(const nav_msgs::Odometry& odom,
                            const sensor_msgs::Imu& /*imu*/,
                            Eigen::Vector4f& control)
@@ -433,6 +603,7 @@ bool BuffMpcBackend::solve(const nav_msgs::Odometry& odom,
 
   double x0[kStateDim];
   estimateFlatState(odom, x0);
+  const ros::Time odom_stamp = odom.header.stamp.isZero() ? now : odom.header.stamp;
 
   double ref_state[kStateDim][kN + 1];
   double ref_input[kInputDim][kN];
@@ -478,8 +649,8 @@ bool BuffMpcBackend::solve(const nav_msgs::Odometry& odom,
                             state_seq_[9 + kStateDim * 1],
                             state_seq_[10 + kStateDim * 1]};
   const bool ok = computeFlatControl(x0, a_pred, u0, control);
-  std::cout << "z_height=" << odom.pose.pose.position.z << std::endl;
-  std::cout << "control: " << control[0] << std::endl;
+  if (debug_enable_)
+    publishDebug(x0, a_pred, u0, control, ok, scp_iter, scp_time, odom_stamp, now);
   last_control_ = control;
   last_solve_time_ = now;
   solved_once_ = true;
