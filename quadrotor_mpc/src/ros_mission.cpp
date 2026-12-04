@@ -1,4 +1,9 @@
 #include "uav_mpc/ros_mission.h"
+#include "uav_mpc/acado_backend.h"
+#include "uav_mpc/buffmpc_backend.h"
+
+#include <cmath>
+#include <algorithm>
 
 Eigen::Vector3f goal;
 Eigen::Quaternionf Q;
@@ -42,7 +47,15 @@ void MPCRos::ExectControl()
 
   ros::Rate rate(ctrl_hz);
 
-  wrapper = new MPCWrapper(nh);
+  // 后端选择：~mpc_backend = "acado"(默认) | "buffmpc"
+  std::string backend_name = "acado";
+  ros::param::param<std::string>("~mpc_backend", backend_name, "acado");
+  if (backend_name == "buffmpc")
+    backend = new BuffMpcBackend();
+  else
+    backend = new AcadoBackend(nh);
+  ROS_INFO("[MPC] backend = %s", backend->name().c_str());
+
   last_request = ros::Time::now();
 
   while(ros::ok())
@@ -75,7 +88,7 @@ void MPCRos::FSMProcess()
 
     if(!mpc_init)
     {
-      mpc_init = wrapper->initSolver(start_odom);
+      mpc_init = backend->init(start_odom);
       ROS_INFO("MPC_INIT");
     }
 
@@ -105,11 +118,15 @@ void MPCRos::FSMProcess()
                                 0, 0, 0,
                                 9.8066, 0, 0, 0;
           }
-          wrapper->gerReference(reference);
-          if(wrapper->getSolution(current_odom, control))
+          fillConstFlatRef(Eigen::Vector3d(hover_odom.pose.pose.position.x,
+                                           hover_odom.pose.pose.position.y,
+                                           hover_odom.pose.pose.position.z),
+                           eulerAngle(0));
+          backend->setReference(reference, flat_ref_);
+          if(backend->solve(current_odom, current_imu, control))
             publishcontrol();
           else
-            exit(0);
+            ROS_ERROR_THROTTLE(1.0, "[MPC] AUTO_HOVER solve failed, hold last control");
           break;
 
         case AUTO_TRACKING:
@@ -124,8 +141,8 @@ void MPCRos::FSMProcess()
             mpc_mode = AUTO_HOVER;
             fsm_switch = 1;
           }
-          wrapper->gerReference(reference);
-          if(wrapper->getSolution(current_odom, control))
+          backend->setReference(reference, flat_ref_);
+          if(backend->solve(current_odom, current_imu, control))
             publishcontrol();
           else
           {
@@ -154,8 +171,22 @@ void MPCRos::FSMProcess()
             mpc_mode = AUTO_HOVER;
             fsm_switch = 1;
           }
-          wrapper->gerReference(reference);
-          if(wrapper->getSolution(current_odom, control))
+          {
+            Eigen::Quaternionf q0(start_odom.pose.pose.orientation.w,
+                                  start_odom.pose.pose.orientation.x,
+                                  start_odom.pose.pose.orientation.y,
+                                  start_odom.pose.pose.orientation.z);
+            Eigen::Vector3f e0 = q0.matrix().eulerAngles(2,1,0);
+            const Eigen::Vector3d from(start_odom.pose.pose.position.x,
+                                       start_odom.pose.pose.position.y,
+                                       current_odom.pose.pose.position.z);
+            const Eigen::Vector3d to(start_odom.pose.pose.position.x,
+                                     start_odom.pose.pose.position.y,
+                                     takeoff_height);
+            fillRampFlatRef(from, to, e0(0), 4.0);
+          }
+          backend->setReference(reference, flat_ref_);
+          if(backend->solve(current_odom, current_imu, control))
             publishcontrol();
           // if(control[0] > 0.45 * 9.8066 / hover_thrust)
           //   control[0] = 0.45 * 9.8066 / hover_thrust;
@@ -193,6 +224,7 @@ void MPCRos::state_Callback(const mavros_msgs::State::ConstPtr& msg)
 
 void MPCRos::imu_Callback(const sensor_msgs::Imu::ConstPtr& msg)
 {
+  current_imu = *msg;
   // 增加安全逻辑：仅在飞机起桨且处于 OFFBOARD 模式时，才更新推力模型
   if (!current_state.armed || current_state.mode != "OFFBOARD")
   {
@@ -233,16 +265,21 @@ void MPCRos::getTrajRef()
   Eigen::Vector4d quat;
   Eigen::Vector3d acc;
   int k = 0;
+  flat_ref_.dt = 0.1;   // 与 traj_tools 的 t_step 一致
+  flat_ref_.samples.clear();
+  flat_ref_.samples.reserve(traj_msg.mpc_ref_points.size());
                         
   for(auto point:traj_msg.mpc_ref_points)
   {
     // calculate orientation according to yaw and acc
     next_px = point.position.x;
     next_py = point.position.y;
-    if(next_px == last_px && next_py == last_py)
+    double dx = next_px - last_px;
+    double dy = next_py - last_py;
+    if(std::fabs(dx) < 1e-6 && std::fabs(dy) < 1e-6)
       yaw = last_yaw;
     else
-      yaw = acos((next_px - last_px)/sqrt((next_px - last_px)*(next_px - last_px) + (next_py - last_py)*(next_py - last_py)));
+      yaw = std::atan2(dy, dx);
     last_yaw = yaw;
     last_px = next_px;
     last_py = next_py;
@@ -254,7 +291,51 @@ void MPCRos::getTrajRef()
                         quat[0], quat[1], quat[2], quat[3],
                         point.velocity.x, point.velocity.y, point.velocity.z,
                         0, 0, 0, 0;
+
+    RefSample sample;
+    sample.p << point.position.x, point.position.y, point.position.z;
+    sample.v << point.velocity.x, point.velocity.y, point.velocity.z;
+    sample.a << point.acceleration.x, point.acceleration.y, point.acceleration.z;
+    sample.yaw = yaw;
+    flat_ref_.samples.push_back(sample);
+
     k++;
+  }
+}
+
+void MPCRos::fillConstFlatRef(const Eigen::Vector3d& p, double yaw)
+{
+  flat_ref_.dt = 0.1;
+  flat_ref_.samples.clear();
+  RefSample s;
+  s.p = p;
+  s.v.setZero();
+  s.a.setZero();
+  s.yaw = yaw;
+  flat_ref_.samples.assign(Ksample + 1, s);
+}
+
+void MPCRos::fillRampFlatRef(const Eigen::Vector3d& from, const Eigen::Vector3d& to,
+                             double yaw, double duration)
+{
+  // 三次 smoothstep：s(0)=0, s(T)=1, s'(0)=s'(T)=0，保证位置/速度连续且可达
+  flat_ref_.dt = 0.1;
+  flat_ref_.samples.clear();
+  const double T = std::max(0.5, duration);
+  const Eigen::Vector3d dp = to - from;
+  for (int i = 0; i <= Ksample; ++i)
+  {
+    const double t = i * flat_ref_.dt;
+    const double tau = std::min(1.0, t / T);
+    const double s = 3.0 * tau * tau - 2.0 * tau * tau * tau;
+    const double ds = (6.0 * tau - 6.0 * tau * tau) / T;
+    const double dds = (6.0 - 12.0 * tau) / (T * T);
+    RefSample sample;
+    sample.p = from + dp * s;
+    sample.v = dp * ds;
+    sample.a = dp * dds;
+    sample.yaw = yaw;
+    flat_ref_.samples.push_back(sample);
   }
 }
 

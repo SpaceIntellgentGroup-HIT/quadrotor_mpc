@@ -19,8 +19,8 @@
 #include <quadrotor_msgs/mpc_ref_traj.h>
 // Eigen
 #include <Eigen/Eigen>
-// MPC Solver
-#include "uav_mpc/mpc_wrapper.h"
+// MPC Solver（后端可切换）
+#include "uav_mpc/mpc_backend.h"
 #include "uav_mpc/thrust_estimator.h"
 
 #define Ksample    20
@@ -56,10 +56,12 @@ class MPCRos
     mavros_msgs::CommandBool arm_cmd;
     mavros_msgs::State current_state;
     nav_msgs::Odometry current_odom, start_odom, hover_odom;
+    sensor_msgs::Imu current_imu;
     geometry_msgs::PoseStamped nav_goal;
     quadrotor_msgs::mpc_ref_traj traj_msg;
     MPCMode mpc_mode;
     Eigen::Vector4f control;
+    RefTraj flat_ref_;   // 后端无关的平坦参考
 
     ros::Time last_request;
     ros::ServiceClient arming_client, set_mode_client;  
@@ -70,7 +72,7 @@ class MPCRos
     ros::Publisher debug_control_pub;
     ros::Publisher debug_hover_thrust_pub;
     
-    MPCWrapper *wrapper;
+    MPCBackend *backend;
     ThrustEstimator *thrust_estimator;
 
     void state_Callback(const mavros_msgs::State::ConstPtr& msg);
@@ -80,6 +82,9 @@ class MPCRos
 
     void FSMProcess();
     void getTrajRef();
+    void fillConstFlatRef(const Eigen::Vector3d& p, double yaw);
+    void fillRampFlatRef(const Eigen::Vector3d& from, const Eigen::Vector3d& to,
+                         double yaw, double duration);
     void acc2quaternion(const Eigen::Vector3d &vector_acc, const double &yaw, Eigen::Vector4d &quat);
     bool reachgoal(nav_msgs::Odometry& msg, Eigen::Vector3f& goal);
     void publishcontrol();

@@ -15,7 +15,7 @@ private:
     double P_;                  // 协方差矩阵 (一阶系统中为标量)
     
     // 延迟补偿时间窗口
-    const double delay_max_ = 0.045; // 45ms
+    const double delay_max_ = 0.095; // 95ms
     const double delay_min_ = 0.035; // 35ms
 
 public:
